@@ -1,0 +1,1321 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch base project
+        run: |
+          git clone https://github.com/JunkFood02/youtubedl-android.git base
+          git -C base checkout d7c6ea110e4c6191fe1958402a62e69fdaee6674
+
+      - name: Apply app code
+        run: |
+          cd base
+          rm -rf app/src/main/java app/src/androidTest app/src/test app/src/main/res/layout app/src/main/res/values
+          mkdir -p app app/src/main app/src/main/java/com/yausername/youtubedl_android_example app/src/main/res/layout app/src/main/res/values
+          cat > app/build.gradle.kts <<'EOF_0'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.yausername.youtubedl_android_example"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.mydownloader.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionName = "1.0"
+                  versionCode = 1
+
+                  // Phones are arm64 (or very old arm32). x86 is only for emulators.
+                  ndk {
+                      abiFilters.add("arm64-v8a")
+                      abiFilters.add("armeabi-v7a")
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      // sign with the debug key so the APK installs without extra setup
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+
+              lint {
+                  // lint is advisory here; never let it block producing the APK
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_1_8
+                  targetCompatibility = JavaVersion.VERSION_1_8
+              }
+          }
+
+          dependencies {
+              implementation(project(":library"))
+              implementation(project(":ffmpeg"))
+              implementation(project(":aria2c"))
+
+              implementation("androidx.appcompat:appcompat:${rootProject.extra["appCompatVer"]}")
+              implementation("androidx.core:core-ktx:${rootProject.extra["coreKtxVer"]}")
+          }
+          EOF_0
+          cat > app/src/main/AndroidManifest.xml <<'EOF_1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission
+                  android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="28" />
+
+              <application
+                  android:name=".App"
+                  android:allowBackup="false"
+                  android:extractNativeLibs="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme"
+                  android:usesCleartextTraffic="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <!-- lets you use Share > this app from YouTube, Instagram, etc. -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".DownloadService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+              </application>
+
+          </manifest>
+          EOF_1
+          cat > app/src/main/java/com/yausername/youtubedl_android_example/App.java <<'EOF_2'
+          package com.yausername.youtubedl_android_example;
+
+          import android.app.Application;
+          import android.util.Log;
+
+          public class App extends Application {
+              private static final String TAG = "App";
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  // Warm up the download engine in the background (first launch unpacks Python, ~10-20 s).
+                  new Thread(() -> {
+                      try {
+                          Engine.ensure(this);
+                      } catch (Exception e) {
+                          Log.e(TAG, "engine init failed (will retry on first use)", e);
+                          return;
+                      }
+                      try {
+                          Log.i(TAG, Engine.updateEngine(this));
+                      } catch (Exception e) {
+                          Log.w(TAG, "engine update skipped: " + e.getMessage());
+                      }
+                  }, "engine-init").start();
+              }
+          }
+          EOF_2
+          cat > app/src/main/java/com/yausername/youtubedl_android_example/DownloadCenter.java <<'EOF_3'
+          package com.yausername.youtubedl_android_example;
+
+          import android.os.Handler;
+          import android.os.Looper;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+
+          /** Shared download state read by the UI and written by DownloadService. */
+          final class DownloadCenter {
+              interface Listener {
+                  void onChanged();
+              }
+
+              static volatile Listener listener;
+              static volatile int progress = 0;
+              static volatile boolean busy = false;
+              static volatile int pending = 0;
+              static volatile int lastStartId = 0;
+              static volatile String current = "";
+              static volatile String status = "";
+              static volatile String processId = null;
+              static final List<String> history = Collections.synchronizedList(new ArrayList<String>());
+
+              private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+              private DownloadCenter() {}
+
+              static synchronized void adjustPending(int delta) {
+                  pending = Math.max(0, pending + delta);
+              }
+
+              static void changed() {
+                  final Listener l = listener;
+                  if (l != null) {
+                      MAIN.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              l.onChanged();
+                          }
+                      });
+                  }
+              }
+
+              static void addHistory(String line) {
+                  history.add(0, line);
+                  while (history.size() > 30) history.remove(history.size() - 1);
+                  changed();
+              }
+          }
+          EOF_3
+          cat > app/src/main/java/com/yausername/youtubedl_android_example/DownloadService.java <<'EOF_4'
+          package com.yausername.youtubedl_android_example;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          import androidx.core.app.NotificationCompat;
+
+          import com.yausername.youtubedl_android.YoutubeDL;
+          import com.yausername.youtubedl_android.YoutubeDLRequest;
+
+          import java.io.File;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          import kotlin.Unit;
+          import kotlin.jvm.functions.Function3;
+
+          /** Runs downloads one after another in a foreground service so they continue when the app is closed. */
+          public class DownloadService extends Service {
+              static final String ACTION_START = "com.mydownloader.app.START";
+              static final String ACTION_CANCEL = "com.mydownloader.app.CANCEL";
+              static final String EXTRA_URL = "url";
+              static final String EXTRA_TITLE = "title";
+              static final String EXTRA_RES = "res";        // 0 = best available
+              static final String EXTRA_AUDIO = "audio";    // "" = video, else "mp3" or "m4a"
+
+              private static final String CHANNEL_ID = "downloads";
+              private static final int NOTIF_ID = 1;
+
+              private final ExecutorService executor = Executors.newSingleThreadExecutor();
+              private PowerManager.WakeLock wakeLock;
+              private long lastNotif = 0;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  createChannel();
+                  PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                  if (pm != null) {
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VideoDownloader:dl");
+                      wakeLock.setReferenceCounted(false);
+                  }
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, final int startId) {
+                  // Must be called quickly after startForegroundService().
+                  goForeground("Starting\u2026", 0);
+                  DownloadCenter.lastStartId = startId;
+
+                  if (intent == null) {
+                      stopSelf(startId);
+                      return START_NOT_STICKY;
+                  }
+                  if (ACTION_CANCEL.equals(intent.getAction())) {
+                      String pid = DownloadCenter.processId;
+                      if (pid != null) {
+                          try { YoutubeDL.getInstance().destroyProcessById(pid); } catch (Exception ignored) { }
+                      }
+                      if (!DownloadCenter.busy) stopSelf(startId);
+                      return START_NOT_STICKY;
+                  }
+
+                  final String url = intent.getStringExtra(EXTRA_URL);
+                  final String title = intent.getStringExtra(EXTRA_TITLE);
+                  final int res = intent.getIntExtra(EXTRA_RES, 0);
+                  final String audio = intent.getStringExtra(EXTRA_AUDIO);
+                  if (url == null) {
+                      stopSelf(startId);
+                      return START_NOT_STICKY;
+                  }
+
+                  DownloadCenter.adjustPending(1);
+                  DownloadCenter.changed();
+                  executor.submit(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (wakeLock != null) wakeLock.acquire(6 * 60 * 60 * 1000L);
+                          try {
+                              runJob(url, title == null || title.isEmpty() ? url : title, res, audio == null ? "" : audio, startId);
+                          } finally {
+                              DownloadCenter.adjustPending(-1);
+                              DownloadCenter.busy = false;
+                              DownloadCenter.processId = null;
+                              DownloadCenter.changed();
+                              if (DownloadCenter.pending == 0 && wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                              // Stops only if nothing newer was requested in the meantime.
+                              if (DownloadCenter.pending == 0) stopSelf(DownloadCenter.lastStartId);
+                          }
+                      }
+                  });
+                  return START_NOT_STICKY;
+              }
+
+              private void runJob(String url, String title, int res, String audio, int startId) {
+                  DownloadCenter.busy = true;
+                  DownloadCenter.current = title;
+                  DownloadCenter.progress = 0;
+                  DownloadCenter.status = "Preparing\u2026";
+                  DownloadCenter.changed();
+                  goForeground(title, 0);
+
+                  File base = getExternalFilesDir(null);
+                  if (base == null) base = getFilesDir();
+                  File tmp = new File(base, "dl/" + System.currentTimeMillis());
+                  try {
+                      Engine.ensure(this);
+                      if (!tmp.exists() && !tmp.mkdirs()) throw new Exception("Cannot create temp folder");
+
+                      YoutubeDLRequest r = new YoutubeDLRequest(url);
+                      r.addOption("--no-playlist");
+                      r.addOption("--no-mtime");
+                      r.addOption("--newline");
+                      r.addOption("--retries", 10);
+                      r.addOption("--fragment-retries", 10);
+                      r.addOption("--socket-timeout", 30);
+                      r.addOption("-o", tmp.getAbsolutePath() + "/%(title).100s.%(ext)s");
+
+                      if (!audio.isEmpty()) {
+                          r.addOption("-f", "bestaudio/best");
+                          r.addOption("-x");
+                          r.addOption("--audio-format", audio);
+                          r.addOption("--audio-quality", "0");
+                      } else {
+                          r.addOption("-f", "bv*+ba/b");
+                          // res = shortest side of the picture (1080 = 1080p, also correct for vertical videos)
+                          String sort = res > 0 ? "res:" + res + ",vcodec:h264,acodec:aac" : "res,vcodec:h264,acodec:aac";
+                          r.addOption("-S", sort);
+                      }
+
+                      // Speed: aria2c with 16 parallel connections per file, plus parallel fragments for HLS/DASH.
+                      r.addOption("--downloader", "libaria2c.so");
+                      r.addOption("--external-downloader-args", "aria2c:-x16 -s16 -k1M --file-allocation=none");
+                      r.addOption("--concurrent-fragments", 8);
+
+                      final String pid = "dl-" + System.currentTimeMillis();
+                      DownloadCenter.processId = pid;
+
+                      Function3<Float, Long, String, Unit> cb = new Function3<Float, Long, String, Unit>() {
+                          @Override
+                          public Unit invoke(Float progress, Long eta, String line) {
+                              int p = Math.max(0, Math.min(100, (int) progress.floatValue()));
+                              DownloadCenter.progress = p;
+                              String text = line == null ? "" : line.trim();
+                              if (text.length() > 160) text = text.substring(0, 160);
+                              DownloadCenter.status = text.isEmpty() ? p + "%" : text;
+                              DownloadCenter.changed();
+                              long now = System.currentTimeMillis();
+                              if (now - lastNotif > 1000) {
+                                  lastNotif = now;
+                                  updateNotification(DownloadCenter.current, p);
+                              }
+                              return Unit.INSTANCE;
+                          }
+                      };
+
+                      YoutubeDL.getInstance().execute(r, pid, cb);
+
+                      DownloadCenter.status = "Saving to Downloads\u2026";
+                      DownloadCenter.progress = 100;
+                      DownloadCenter.changed();
+
+                      File result = pickResult(tmp);
+                      if (result == null) throw new Exception("Download finished but no file was produced");
+                      String where = Saver.save(this, result);
+                      DownloadCenter.addHistory("\u2713 " + result.getName() + "\n   saved in " + where);
+                      DownloadCenter.status = "Done";
+                  } catch (Exception e) {
+                      if (e instanceof YoutubeDL.CanceledException) {
+                          DownloadCenter.addHistory("\u2717 Cancelled: " + title);
+                          DownloadCenter.status = "Cancelled";
+                      } else {
+                          DownloadCenter.addHistory("\u2717 " + title + "\n   " + friendlyError(e));
+                          DownloadCenter.status = "Failed";
+                      }
+                  } finally {
+                      deleteRecursively(tmp);
+                      DownloadCenter.changed();
+                  }
+              }
+
+              /** Largest finished file in the temp folder (ignores partial/temporary files). */
+              private static File pickResult(File dir) {
+                  File[] files = dir.listFiles();
+                  if (files == null) return null;
+                  File best = null;
+                  for (File f : files) {
+                      String n = f.getName().toLowerCase();
+                      if (!f.isFile() || n.endsWith(".part") || n.endsWith(".ytdl") || n.endsWith(".aria2")
+                              || n.endsWith(".temp") || n.endsWith(".tmp")) continue;
+                      if (best == null || f.length() > best.length()) best = f;
+                  }
+                  return best;
+              }
+
+              private static String friendlyError(Exception e) {
+                  String m = e.getMessage() == null ? e.toString() : e.getMessage();
+                  String last = m;
+                  for (String line : m.split("\n")) {
+                      if (line.contains("ERROR")) last = line;
+                  }
+                  last = last.trim();
+                  if (last.length() > 220) last = last.substring(0, 220) + "\u2026";
+                  String lower = m.toLowerCase();
+                  if (lower.contains("unsupported url")) last += "\n   (this link isn't supported or isn't a video page)";
+                  else if (lower.contains("sign in") || lower.contains("login") || lower.contains("cookies"))
+                      last += "\n   (the site wants you to be logged in; private/age-restricted videos can't be downloaded)";
+                  else if (lower.contains("javascript runtime") || lower.contains("403"))
+                      last += "\n   (the site blocked the request; YouTube often does this with older engines)";
+                  return last;
+              }
+
+              private static void deleteRecursively(File f) {
+                  if (f == null || !f.exists()) return;
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) deleteRecursively(k);
+                  //noinspection ResultOfMethodCallIgnored
+                  f.delete();
+              }
+
+              // ---- notifications ----
+
+              private void createChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Downloads", NotificationManager.IMPORTANCE_LOW);
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.createNotificationChannel(ch);
+                  }
+              }
+
+              private Notification buildNotification(String text, int progress) {
+                  Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent openPi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  Intent cancel = new Intent(this, DownloadService.class).setAction(ACTION_CANCEL);
+                  PendingIntent cancelPi = PendingIntent.getService(this, 1, cancel, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  NotificationCompat.Builder b = new NotificationCompat.Builder(this, CHANNEL_ID)
+                          .setSmallIcon(android.R.drawable.stat_sys_download)
+                          .setContentTitle("Downloading")
+                          .setContentText(text)
+                          .setContentIntent(openPi)
+                          .setOnlyAlertOnce(true)
+                          .setOngoing(true)
+                          .addAction(0, "Cancel", cancelPi);
+                  b.setProgress(100, progress, progress <= 0);
+                  return b.build();
+              }
+
+              private void goForeground(String text, int progress) {
+                  Notification n = buildNotification(text, progress);
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                  } else {
+                      startForeground(NOTIF_ID, n);
+                  }
+              }
+
+              private void updateNotification(String text, int progress) {
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm != null) {
+                      try { nm.notify(NOTIF_ID, buildNotification(text, progress)); } catch (Exception ignored) { }
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                  executor.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF_4
+          cat > app/src/main/java/com/yausername/youtubedl_android_example/Engine.java <<'EOF_5'
+          package com.yausername.youtubedl_android_example;
+
+          import android.content.Context;
+
+          import com.yausername.aria2c.Aria2c;
+          import com.yausername.ffmpeg.FFmpeg;
+          import com.yausername.youtubedl_android.YoutubeDL;
+          import com.yausername.youtubedl_android.YoutubeDLRequest;
+
+          import java.io.File;
+          import java.util.ArrayList;
+
+          /** Initialises yt-dlp, ffmpeg and aria2c exactly once. Safe to call from any background thread. */
+          final class Engine {
+              private static boolean ready = false;
+
+              private Engine() {}
+
+              static synchronized void ensure(Context context) throws Exception {
+                  if (ready) return;
+                  Context app = context.getApplicationContext();
+                  YoutubeDL.getInstance().init(app);
+                  FFmpeg.getInstance().init(app);
+                  Aria2c.getInstance().init(app);
+                  ready = true;
+              }
+
+              /**
+               * Downloads the newest yt-dlp (sites change constantly, so the bundled copy goes stale).
+               * Verifies that the new version runs; otherwise restores the bundled one.
+               */
+              static synchronized String updateEngine(Context context) throws Exception {
+                  ensure(context);
+                  Context app = context.getApplicationContext();
+                  YoutubeDL.UpdateStatus status = YoutubeDL.getInstance().updateYoutubeDL(app, YoutubeDL.UpdateChannel._STABLE);
+                  if (status == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE) {
+                      return "Downloader engine is already up to date";
+                  }
+                  try {
+                      YoutubeDLRequest check = new YoutubeDLRequest(new ArrayList<String>());
+                      check.addOption("--version");
+                      YoutubeDL.getInstance().execute(check);
+                  } catch (Exception e) {
+                      File dir = new File(new File(app.getNoBackupFilesDir(), YoutubeDL.baseName), YoutubeDL.ytdlpDirName);
+                      deleteRecursively(dir);
+                      YoutubeDL.getInstance().init_ytdlp(app, dir);
+                      throw new Exception("The new version did not run on this phone, so the built-in one was restored");
+                  }
+                  String name = YoutubeDL.getInstance().versionName(app);
+                  return "Downloader engine updated" + (name != null ? " to " + name : "");
+              }
+
+              private static void deleteRecursively(File f) {
+                  if (f == null || !f.exists()) return;
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) deleteRecursively(k);
+                  //noinspection ResultOfMethodCallIgnored
+                  f.delete();
+              }
+          }
+          EOF_5
+          cat > app/src/main/java/com/yausername/youtubedl_android_example/MainActivity.java <<'EOF_6'
+          package com.yausername.youtubedl_android_example;
+
+          import android.Manifest;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.View;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.ProgressBar;
+          import android.widget.Spinner;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+
+          import com.yausername.youtubedl_android.YoutubeDL;
+          import com.yausername.youtubedl_android.YoutubeDLRequest;
+          import com.yausername.youtubedl_android.mapper.VideoFormat;
+          import com.yausername.youtubedl_android.mapper.VideoInfo;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public class MainActivity extends AppCompatActivity implements DownloadCenter.Listener {
+
+              private static final Pattern URL_PATTERN = Pattern.compile("https?://[^\\s\"'<>]+");
+              private static final int[] STANDARD_RES = {2160, 1440, 1080, 720, 480, 360, 240};
+              private static final int REQ_PERMS = 42;
+
+              /** One entry in the quality drop-down. */
+              private static final class Quality {
+                  final String label;
+                  final int res;        // 0 = best
+                  final String audio;   // "" = video
+                  Quality(String label, int res, String audio) {
+                      this.label = label;
+                      this.res = res;
+                      this.audio = audio;
+                  }
+              }
+
+              private final ExecutorService executor = Executors.newSingleThreadExecutor();
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final List<Quality> qualities = new ArrayList<Quality>();
+
+              private EditText etUrl;
+              private Button btnFetch;
+              private Button btnDownload;
+              private TextView tvInfo;
+              private Spinner spQuality;
+              private TextView tvStatus;
+              private ProgressBar progressBar;
+              private Button btnCancel;
+              private TextView tvHistory;
+
+              private String fetchedUrl = null;
+              private String fetchedTitle = "";
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_main);
+
+                  etUrl = findViewById(R.id.et_url);
+                  btnFetch = findViewById(R.id.btn_fetch);
+                  btnDownload = findViewById(R.id.btn_download);
+                  tvInfo = findViewById(R.id.tv_info);
+                  spQuality = findViewById(R.id.sp_quality);
+                  tvStatus = findViewById(R.id.tv_status);
+                  progressBar = findViewById(R.id.progress_bar);
+                  btnCancel = findViewById(R.id.btn_cancel);
+                  tvHistory = findViewById(R.id.tv_history);
+
+                  findViewById(R.id.btn_paste).setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          pasteFromClipboard();
+                      }
+                  });
+                  btnFetch.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          fetchInfo();
+                      }
+                  });
+                  btnDownload.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          startDownload();
+                      }
+                  });
+                  btnCancel.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Intent i = new Intent(MainActivity.this, DownloadService.class).setAction(DownloadService.ACTION_CANCEL);
+                          ContextCompat.startForegroundService(MainActivity.this, i);
+                      }
+                  });
+
+                  findViewById(R.id.btn_update).setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          updateEngine();
+                      }
+                  });
+
+                  requestNotificationPermission();
+                  handleIntent(getIntent());
+                  refresh();
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  handleIntent(intent);
+              }
+
+              /** Handles "Share > this app" from other apps. */
+              private void handleIntent(Intent intent) {
+                  if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+                  String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+                  String url = extractUrl(text);
+                  if (url != null) {
+                      etUrl.setText(url);
+                      fetchInfo();
+                  }
+              }
+
+              @Override
+              protected void onStart() {
+                  super.onStart();
+                  DownloadCenter.listener = this;
+                  refresh();
+              }
+
+              @Override
+              protected void onStop() {
+                  if (DownloadCenter.listener == this) DownloadCenter.listener = null;
+                  super.onStop();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  executor.shutdownNow();
+                  super.onDestroy();
+              }
+
+              @Override
+              public void onChanged() {
+                  refresh();
+              }
+
+              private void refresh() {
+                  boolean busy = DownloadCenter.busy;
+                  int pending = DownloadCenter.pending;
+                  if (busy) {
+                      String extra = pending > 1 ? "  (+" + (pending - 1) + " queued)" : "";
+                      tvStatus.setText(DownloadCenter.current + extra + "\n" + DownloadCenter.status);
+                      progressBar.setVisibility(View.VISIBLE);
+                      progressBar.setProgress(DownloadCenter.progress);
+                      btnCancel.setVisibility(View.VISIBLE);
+                  } else {
+                      tvStatus.setText(DownloadCenter.status.isEmpty() ? getString(R.string.idle) : DownloadCenter.status);
+                      progressBar.setVisibility(View.GONE);
+                      btnCancel.setVisibility(View.GONE);
+                  }
+                  StringBuilder sb = new StringBuilder();
+                  synchronized (DownloadCenter.history) {
+                      for (String h : DownloadCenter.history) sb.append(h).append("\n\n");
+                  }
+                  tvHistory.setText(sb.toString());
+              }
+
+              // ---- link handling ----
+
+              private static String extractUrl(String text) {
+                  if (text == null) return null;
+                  Matcher m = URL_PATTERN.matcher(text);
+                  return m.find() ? m.group() : null;
+              }
+
+              private void pasteFromClipboard() {
+                  ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                  String text = null;
+                  if (cm != null && cm.hasPrimaryClip()) {
+                      ClipData clip = cm.getPrimaryClip();
+                      if (clip != null && clip.getItemCount() > 0) {
+                          CharSequence cs = clip.getItemAt(0).coerceToText(this);
+                          if (cs != null) text = cs.toString();
+                      }
+                  }
+                  String url = extractUrl(text);
+                  if (url == null) {
+                      Toast.makeText(this, R.string.no_link_in_clipboard, Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  etUrl.setText(url);
+                  fetchInfo();
+              }
+
+              private void fetchInfo() {
+                  final String url = extractUrl(etUrl.getText().toString());
+                  if (url == null) {
+                      etUrl.setError(getString(R.string.url_error));
+                      return;
+                  }
+                  etUrl.setText(url);
+                  btnFetch.setEnabled(false);
+                  btnDownload.setVisibility(View.GONE);
+                  spQuality.setVisibility(View.GONE);
+                  tvInfo.setVisibility(View.VISIBLE);
+                  tvInfo.setText(R.string.fetching);
+
+                  executor.submit(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              Engine.ensure(MainActivity.this);
+                              YoutubeDLRequest req = new YoutubeDLRequest(url);
+                              req.addOption("--no-playlist");
+                              req.addOption("--socket-timeout", 20);
+                              final VideoInfo info = YoutubeDL.getInstance().getInfo(req);
+                              main.post(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      showInfo(url, info);
+                                  }
+                              });
+                          } catch (final Exception e) {
+                              main.post(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      showFetchError(e);
+                                  }
+                              });
+                          }
+                      }
+                  });
+              }
+
+              private void showFetchError(Exception e) {
+                  btnFetch.setEnabled(true);
+                  String m = e.getMessage() == null ? e.toString() : e.getMessage();
+                  String last = m;
+                  for (String line : m.split("\n")) {
+                      if (line.contains("ERROR")) last = line;
+                  }
+                  if (last.length() > 300) last = last.substring(0, 300) + "\u2026";
+                  tvInfo.setText(getString(R.string.fetch_failed) + "\n" + last.trim());
+              }
+
+              private void showInfo(String url, VideoInfo info) {
+                  btnFetch.setEnabled(true);
+                  fetchedUrl = url;
+                  fetchedTitle = info.getTitle() == null ? url : info.getTitle();
+
+                  int maxRes = 0;
+                  List<VideoFormat> formats = info.getFormats();
+                  if (formats != null) {
+                      for (VideoFormat f : formats) {
+                          String vc = f.getVcodec();
+                          if (vc == null || "none".equals(vc)) continue;
+                          int shortSide = shortSide(f.getWidth(), f.getHeight());
+                          if (shortSide > maxRes) maxRes = shortSide;
+                      }
+                  }
+                  if (maxRes == 0) maxRes = shortSide(info.getWidth(), info.getHeight());
+
+                  qualities.clear();
+                  qualities.add(new Quality(maxRes > 0 ? "Best available (" + maxRes + "p)" : "Best available", 0, ""));
+                  for (int res : STANDARD_RES) {
+                      if (maxRes == 0 || res <= maxRes) {
+                          if (res == maxRes) continue; // already covered by "Best available"
+                          qualities.add(new Quality(label(res), res, ""));
+                      }
+                  }
+                  qualities.add(new Quality("Audio only - MP3", 0, "mp3"));
+                  qualities.add(new Quality("Audio only - M4A", 0, "m4a"));
+
+                  List<String> labels = new ArrayList<String>();
+                  for (Quality q : qualities) labels.add(q.label);
+                  ArrayAdapter<String> adapter = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, labels);
+                  adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  spQuality.setAdapter(adapter);
+                  spQuality.setSelection(0);
+
+                  StringBuilder sb = new StringBuilder(fetchedTitle);
+                  if (info.getUploader() != null) sb.append("\n").append(info.getUploader());
+                  if (info.getDuration() > 0) sb.append("\n").append(formatDuration(info.getDuration()));
+                  tvInfo.setText(sb.toString());
+                  spQuality.setVisibility(View.VISIBLE);
+                  btnDownload.setVisibility(View.VISIBLE);
+              }
+
+              private static int shortSide(int w, int h) {
+                  if (w > 0 && h > 0) return Math.min(w, h);
+                  return Math.max(w, h);
+              }
+
+              private static String label(int res) {
+                  if (res == 2160) return "2160p (4K)";
+                  if (res == 1440) return "1440p (2K)";
+                  return res + "p";
+              }
+
+              private static String formatDuration(int seconds) {
+                  int h = seconds / 3600;
+                  int m = (seconds % 3600) / 60;
+                  int s = seconds % 60;
+                  return h > 0 ? String.format("%d:%02d:%02d", h, m, s) : String.format("%d:%02d", m, s);
+              }
+
+              private void updateEngine() {
+                  if (DownloadCenter.busy) {
+                      Toast.makeText(this, R.string.update_wait, Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  Toast.makeText(this, R.string.updating, Toast.LENGTH_SHORT).show();
+                  executor.submit(new Runnable() {
+                      @Override
+                      public void run() {
+                          String result;
+                          try {
+                              result = Engine.updateEngine(MainActivity.this);
+                          } catch (Exception e) {
+                              result = "Update failed: " + e.getMessage();
+                          }
+                          final String msg = result;
+                          main.post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                              }
+                          });
+                      }
+                  });
+              }
+
+              // ---- downloading ----
+
+              private void requestNotificationPermission() {
+                  if (Build.VERSION.SDK_INT >= 33
+                          && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_PERMS);
+                  }
+              }
+
+              private void startDownload() {
+                  if (fetchedUrl == null) return;
+                  if (Build.VERSION.SDK_INT <= 28
+                          && ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                      ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_PERMS);
+                      Toast.makeText(this, R.string.allow_storage_then_retry, Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  int pos = spQuality.getSelectedItemPosition();
+                  if (pos < 0 || pos >= qualities.size()) return;
+                  Quality q = qualities.get(pos);
+
+                  Intent i = new Intent(this, DownloadService.class);
+                  i.setAction(DownloadService.ACTION_START);
+                  i.putExtra(DownloadService.EXTRA_URL, fetchedUrl);
+                  i.putExtra(DownloadService.EXTRA_TITLE, fetchedTitle);
+                  i.putExtra(DownloadService.EXTRA_RES, q.res);
+                  i.putExtra(DownloadService.EXTRA_AUDIO, q.audio);
+                  ContextCompat.startForegroundService(this, i);
+                  Toast.makeText(this, R.string.added_to_queue, Toast.LENGTH_SHORT).show();
+              }
+          }
+          EOF_6
+          cat > app/src/main/java/com/yausername/youtubedl_android_example/Saver.java <<'EOF_7'
+          package com.yausername.youtubedl_android_example;
+
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.media.MediaScannerConnection;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.webkit.MimeTypeMap;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.util.Locale;
+
+          /** Copies a finished file into the public Downloads/VideoDownloader folder. */
+          final class Saver {
+              static final String FOLDER = "VideoDownloader";
+
+              private Saver() {}
+
+              static String save(Context context, File src) throws IOException {
+                  String name = src.getName();
+                  String mime = guessMime(name);
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      ContentResolver cr = context.getContentResolver();
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                      v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                      v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER);
+                      v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                      Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                      if (uri == null) throw new IOException("Could not create file in Downloads");
+                      try {
+                          OutputStream os = cr.openOutputStream(uri);
+                          if (os == null) throw new IOException("Could not open file in Downloads");
+                          copy(src, os);
+                      } catch (IOException e) {
+                          cr.delete(uri, null, null);
+                          throw e;
+                      }
+                      ContentValues done = new ContentValues();
+                      done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                      cr.update(uri, done, null, null);
+                      return "Downloads/" + FOLDER + "/" + name;
+                  } else {
+                      File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), FOLDER);
+                      if (!dir.exists() && !dir.mkdirs()) throw new IOException("Could not create " + dir);
+                      File out = uniqueFile(dir, name);
+                      copy(src, new FileOutputStream(out));
+                      MediaScannerConnection.scanFile(context, new String[]{out.getAbsolutePath()}, null, null);
+                      return "Downloads/" + FOLDER + "/" + out.getName();
+                  }
+              }
+
+              private static void copy(File src, OutputStream os) throws IOException {
+                  InputStream is = new FileInputStream(src);
+                  try {
+                      byte[] buf = new byte[256 * 1024];
+                      int n;
+                      while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                      os.flush();
+                  } finally {
+                      try { is.close(); } catch (IOException ignored) { }
+                      try { os.close(); } catch (IOException ignored) { }
+                  }
+              }
+
+              private static File uniqueFile(File dir, String name) {
+                  File f = new File(dir, name);
+                  if (!f.exists()) return f;
+                  int dot = name.lastIndexOf('.');
+                  String base = dot > 0 ? name.substring(0, dot) : name;
+                  String ext = dot > 0 ? name.substring(dot) : "";
+                  int i = 1;
+                  while (f.exists()) {
+                      f = new File(dir, base + " (" + i + ")" + ext);
+                      i++;
+                  }
+                  return f;
+              }
+
+              private static String guessMime(String name) {
+                  int dot = name.lastIndexOf('.');
+                  String ext = dot >= 0 ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+                  if (ext.equals("mkv")) return "video/x-matroska";
+                  String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                  return mime != null ? mime : "application/octet-stream";
+              }
+          }
+          EOF_7
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF_8'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:fillViewport="true">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="16dp">
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="@string/headline"
+                      android:textSize="22sp"
+                      android:textStyle="bold" />
+
+                  <EditText
+                      android:id="@+id/et_url"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="12dp"
+                      android:hint="@string/url_hint"
+                      android:imeOptions="actionDone"
+                      android:importantForAutofill="no"
+                      android:inputType="textUri"
+                      android:maxLines="3" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal">
+
+                      <Button
+                          android:id="@+id/btn_paste"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:text="@string/btn_paste" />
+
+                      <Button
+                          android:id="@+id/btn_fetch"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:text="@string/btn_fetch" />
+                  </LinearLayout>
+
+                  <TextView
+                      android:id="@+id/tv_info"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="12dp"
+                      android:textSize="15sp"
+                      android:visibility="gone" />
+
+                  <Spinner
+                      android:id="@+id/sp_quality"
+                      android:layout_width="match_parent"
+                      android:layout_height="48dp"
+                      android:layout_marginTop="8dp"
+                      android:visibility="gone" />
+
+                  <Button
+                      android:id="@+id/btn_download"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="@string/btn_download"
+                      android:visibility="gone" />
+
+                  <View
+                      android:layout_width="match_parent"
+                      android:layout_height="1dp"
+                      android:layout_marginTop="16dp"
+                      android:layout_marginBottom="12dp"
+                      android:background="#33000000" />
+
+                  <TextView
+                      android:id="@+id/tv_status"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:textSize="14sp" />
+
+                  <ProgressBar
+                      android:id="@+id/progress_bar"
+                      style="?android:attr/progressBarStyleHorizontal"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp"
+                      android:max="100"
+                      android:visibility="gone" />
+
+                  <Button
+                      android:id="@+id/btn_cancel"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="@string/btn_cancel"
+                      android:visibility="gone" />
+
+                  <TextView
+                      android:id="@+id/tv_history"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:textSize="13sp" />
+
+                  <Button
+                      android:id="@+id/btn_update"
+                      style="?android:attr/buttonBarButtonStyle"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="@string/btn_update" />
+              </LinearLayout>
+          </ScrollView>
+          EOF_8
+          cat > app/src/main/res/values/colors.xml <<'EOF_9'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="colorPrimary">#3F51B5</color>
+              <color name="colorPrimaryDark">#303F9F</color>
+              <color name="colorAccent">#FF4081</color>
+          </resources>
+          EOF_9
+          cat > app/src/main/res/values/strings.xml <<'EOF_10'
+          <resources>
+              <string name="app_name">Video Downloader</string>
+              <string name="headline">Paste a link, pick a quality</string>
+              <string name="url_hint">Paste video link here</string>
+              <string name="btn_paste">Paste</string>
+              <string name="btn_fetch">Get qualities</string>
+              <string name="btn_download">Download</string>
+              <string name="btn_cancel">Cancel current download</string>
+              <string name="url_error">Enter a valid link starting with http</string>
+              <string name="fetching">Checking the link… (the first launch needs 10-20 seconds to set up)</string>
+              <string name="fetch_failed">Could not read this link.</string>
+              <string name="no_link_in_clipboard">No link found in the clipboard</string>
+              <string name="allow_storage_then_retry">Allow storage access, then tap Download again</string>
+              <string name="added_to_queue">Download started. You can leave the app.</string>
+              <string name="idle">Ready</string>
+              <string name="btn_update">Update downloader engine (fixes broken sites)</string>
+              <string name="updating">Updating… this can take a minute</string>
+              <string name="update_wait">Wait for the current download to finish first</string>
+          </resources>
+          EOF_10
+          cat > app/src/main/res/values/styles.xml <<'EOF_11'
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+                  <item name="colorPrimary">@color/colorPrimary</item>
+                  <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+                  <item name="colorAccent">@color/colorAccent</item>
+              </style>
+          </resources>
+          EOF_11
+          cat > build.gradle.kts <<'EOF_12'
+          // Top-level build file where you can add configuration options common to all sub-projects/modules.
+          buildscript {
+              val kotlin_version by extra("1.7.22")
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+              dependencies {
+                  classpath("com.android.tools.build:gradle:7.4.2")
+                  classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version")
+
+                  // NOTE: Do not place your application dependencies here; they belong
+                  // in the individual module build.gradle files
+              }
+          }
+
+          val versionMajor = 0
+          val versionMinor = 17
+          val versionPatch = 2
+          val versionBuild = 0 // bump for dogfood builds, public betas, etc.
+          val versionCode = versionMajor * 100000 + versionMinor * 1000 + versionPatch * 100 + versionBuild
+          val versionName = "$versionMajor.$versionMinor.$versionPatch"
+
+          extra.apply {
+              set("versionCode", versionCode)
+              set("versionName", "$versionMajor.$versionMinor.$versionPatch")
+              set("appCompatVer", "1.4.2")
+              set("junitVer", "4.13.2")
+              set("androidJunitVer", "1.1.3")
+              set("espressoVer", "3.4.0")
+              set("jacksonVer", "2.11.1")
+              set("commonsIoVer", "2.5") // supports java 1.6
+              set("commonsCompressVer", "1.12") // supports java 1.6
+              set("coreKtxVer", "1.8.0")
+          }
+
+          allprojects {
+              group = "com.github.yausername"
+              version = versionName
+          }
+
+          tasks.register<Delete>("clean") {
+              delete(rootProject.layout.buildDirectory)
+          }
+
+          tasks.register("packagePublishedArtifacts") {
+              val librariesToPublish = listOf("common", "library", "aria2c", "ffmpeg")
+              librariesToPublish.forEach {
+                  dependsOn(":$it:publishReleasePublicationToMavenRepository")
+              }
+              doLast {
+                  exec {
+                      workingDir = project.buildDir.resolve("staging-deploy")
+                      standardOutput = System.out
+                      errorOutput = System.err
+
+                      val zipCommands = listOf(
+                          "zip",
+                          "-r",
+                          project.buildDir.resolve("archive-$versionName.zip").absolutePath,
+                      ) + librariesToPublish.map { "io/github/junkfood02/youtubedl-android/$it/$versionName" }
+
+                      commandLine(zipCommands)
+                  }
+              }
+
+          }
+
+
+          EOF_12
+          cat > gradle.properties <<'EOF_13'
+          # Project-wide Gradle settings.
+          # IDE (e.g. Android Studio) users:
+          # Gradle settings configured through the IDE *will override*
+          # any settings specified in this file.
+          # For more details on how to configure your build environment visit
+          # http://www.gradle.org/docs/current/userguide/build_environment.html
+          # Specifies the JVM arguments used for the daemon process.
+          # The setting is particularly useful for tweaking memory settings.
+          android.enableJetifier=true
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          # When configured, Gradle will run in incubating parallel mode.
+          # This option should only be used with decoupled projects. More details, visit
+          # http://www.gradle.org/docs/current/userguide/multi_project_builds.html#sec:decoupled_projects
+          # org.gradle.parallel=true
+
+          android.suppressUnsupportedCompileSdk=34
+          EOF_13
+          cat > settings.gradle.kts <<'EOF_14'
+          include(":common", ":app", ":library", ":ffmpeg", ":aria2c")
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  // e.g this is how you would add jitpack
+                  maven("https://jitpack.io")
+                  // Add any repositories you would be adding to all projects here
+              }
+          }
+          EOF_14
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Build APK
+        working-directory: base
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp base/app/build/outputs/apk/release/*.apk out/VideoDownloader.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoDownloader-apk
+          path: out/VideoDownloader.apk
